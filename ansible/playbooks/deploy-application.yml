@@ -1,0 +1,247 @@
+---
+- name: Deploy application to Kubernetes
+  hosts: k8s_master
+  become_user: vagrant
+  tasks:
+    - name: Wait for Kubernetes API server to be ready
+      shell: kubectl get nodes
+      register: api_ready
+      until: api_ready.rc == 0
+      retries: 20
+      delay: 15
+
+    - name: Create myapp namespace
+      shell: kubectl get namespace myapp || kubectl create namespace myapp
+
+    - name: Create MySQL PV
+      copy:
+        dest: /tmp/mysql-pv.yaml
+        content: |
+          apiVersion: v1
+          kind: PersistentVolume
+          metadata:
+            name: mysql-pv
+          spec:
+            capacity:
+              storage: 5Gi
+            accessModes:
+              - ReadWriteMany
+            nfs:
+              server: 192.168.56.13
+              path: /srv/nfs/k8s/mysql
+            persistentVolumeReclaimPolicy: Retain
+
+    - name: Create MySQL PVC
+      copy:
+        dest: /tmp/mysql-pvc.yaml
+        content: |
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: mysql-pvc
+            namespace: myapp
+          spec:
+            accessModes:
+              - ReadWriteMany
+            resources:
+              requests:
+                storage: 5Gi
+
+    - name: Create MySQL ConfigMap
+      copy:
+        dest: /tmp/mysql-configmap.yaml
+        content: |
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: mysql-config
+            namespace: myapp
+          data:
+            init.sql: |
+              CREATE TABLE IF NOT EXISTS counter (
+                id    INT PRIMARY KEY DEFAULT 1,
+                value INT NOT NULL DEFAULT 0
+              );
+              INSERT INTO counter (id, value) VALUES (1, 0) ON DUPLICATE KEY UPDATE id=id;
+
+    - name: Create MySQL Deployment
+      copy:
+        dest: /tmp/mysql-deployment.yaml
+        content: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: mysql
+            namespace: myapp
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: mysql
+            template:
+              metadata:
+                labels:
+                  app: mysql
+              spec:
+                containers:
+                - name: mysql
+                  image: mysql:8.0
+                  ports:
+                  - containerPort: 3306
+                  env:
+                  - name: MYSQL_DATABASE
+                    value: myappdb
+                  - name: MYSQL_USER
+                    value: appuser
+                  - name: MYSQL_PASSWORD
+                    value: "{{ vault_db_password }}"
+                  - name: MYSQL_ROOT_PASSWORD
+                    value: "{{ vault_db_root_password }}"
+                  volumeMounts:
+                  - name: mysql-storage
+                    mountPath: /var/lib/mysql
+                  - name: init-script
+                    mountPath: /docker-entrypoint-initdb.d
+                volumes:
+                - name: mysql-storage
+                  persistentVolumeClaim:
+                    claimName: mysql-pvc
+                - name: init-script
+                  configMap:
+                    name: mysql-config
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: mysql-service
+            namespace: myapp
+          spec:
+            selector:
+              app: mysql
+            ports:
+            - port: 3306
+              targetPort: 3306
+            type: ClusterIP
+
+    - name: Create Backend Deployment
+      copy:
+        dest: /tmp/backend-deployment.yaml
+        content: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: backend
+            namespace: myapp
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: backend
+            template:
+              metadata:
+                labels:
+                  app: backend
+              spec:
+                containers:
+                - name: backend
+                  image: 192.168.56.13:8082/myapp-backend:latest
+                  imagePullPolicy: Always
+                  ports:
+                  - containerPort: 3000
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 3000
+                    initialDelaySeconds: 5
+                    periodSeconds: 10
+                  env:
+                  - name: DB_HOST
+                    value: mysql-service
+                  - name: DB_PORT
+                    value: "3306"
+                  - name: DB_NAME
+                    value: myappdb
+                  - name: DB_USER
+                    value: appuser
+                  - name: DB_PASSWORD
+                    value: "{{ vault_db_password }}"
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: backend-service
+            namespace: myapp
+          spec:
+            selector:
+              app: backend
+            ports:
+            - port: 80
+              targetPort: 3000
+              nodePort: 30081
+            type: NodePort
+
+    - name: Create Frontend Deployment
+      copy:
+        dest: /tmp/frontend-deployment.yaml
+        content: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: frontend
+            namespace: myapp
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app: frontend
+            template:
+              metadata:
+                labels:
+                  app: frontend
+              spec:
+                containers:
+                - name: frontend
+                  image: 192.168.56.13:8082/myapp-frontend:latest
+                  imagePullPolicy: Always
+                  ports:
+                  - containerPort: 80
+                  readinessProbe:
+                    tcpSocket:
+                      port: 80
+                    initialDelaySeconds: 5
+                    periodSeconds: 10
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: frontend-service
+            namespace: myapp
+          spec:
+            selector:
+              app: frontend
+            ports:
+            - port: 80
+              targetPort: 80
+              nodePort: 30082
+            type: NodePort
+
+    - name: Apply all application resources
+      shell: |
+        kubectl apply -f /tmp/mysql-pv.yaml
+        kubectl apply -f /tmp/mysql-pvc.yaml
+        kubectl apply -f /tmp/mysql-configmap.yaml
+        kubectl apply -f /tmp/mysql-deployment.yaml
+        kubectl apply -f /tmp/backend-deployment.yaml
+        kubectl apply -f /tmp/frontend-deployment.yaml
+
+    - name: Display deployment information
+      debug:
+        msg:
+          - "================================================================"
+          - "Application deployed to Kubernetes!"
+          - "  Frontend: http://192.168.56.10:30082"
+          - "  Backend:  http://192.168.56.10:30081"
+          - "  Jenkins:  http://192.168.56.10:30080"
+          - "  Gitea:    http://192.168.56.13:3000"
+          - "  Nexus:    http://192.168.56.13:8081"
+          - "================================================================"

@@ -1,0 +1,53 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY = '192.168.56.13:8082'
+        IMAGE_NAME      = 'myapp-backend'
+        KUBE_NAMESPACE  = 'myapp'
+    }
+
+    stages {
+        stage('Clone') {
+            steps {
+                git branch: 'main', url: 'http://192.168.56.13:3000/vagrant/myapp-backend.git'
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                sh "docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} ."
+                sh "docker tag ${IMAGE_NAME}:${BUILD_NUMBER} ${DOCKER_REGISTRY}/${IMAGE_NAME}:${BUILD_NUMBER}"
+                sh "docker tag ${IMAGE_NAME}:${BUILD_NUMBER} ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest"
+            }
+        }
+
+        stage('Push to Nexus') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
+                                                  usernameVariable: 'NEXUS_USER',
+                                                  passwordVariable: 'NEXUS_PASSWORD')]) {
+                    sh 'echo "$NEXUS_PASSWORD" | docker login ${DOCKER_REGISTRY} -u "$NEXUS_USER" --password-stdin'
+                    sh "docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:${BUILD_NUMBER}"
+                    sh "docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest"
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                sh """
+                    kubectl set image deployment/backend \
+                        backend=${DOCKER_REGISTRY}/${IMAGE_NAME}:${BUILD_NUMBER} \
+                        -n ${KUBE_NAMESPACE}
+                    kubectl rollout status deployment/backend -n ${KUBE_NAMESPACE}
+                """
+            }
+        }
+    }
+
+    post {
+        success { echo "Backend deployed: ${DOCKER_REGISTRY}/${IMAGE_NAME}:${BUILD_NUMBER}" }
+        failure { echo "Backend pipeline failed!" }
+    }
+}

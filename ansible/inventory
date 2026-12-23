@@ -1,0 +1,10 @@
+[k8s_master]
+master
+[k8s_workers]
+worker1
+worker2
+[devops]
+devops-vm
+[all:vars]
+ansible_user=vagrant
+ansible_ssh_common_args='-F ssh_config'

@@ -1,0 +1,66 @@
+---
+# Main orchestration playbook
+- name: Setup common on all nodes
+  hosts: all
+  become: yes
+  roles:
+    - common
+
+- name: Setup master node
+  hosts: k8s_master
+  become: yes
+  roles:
+    - master
+
+- name: Fetch join command from master
+  hosts: k8s_master
+  become: yes
+  tasks:
+    - name: Fetch join command to local machine
+      fetch:
+        src: /tmp/kubeadm_join_command.sh
+        dest: /tmp/kubeadm_join_command.sh
+        flat: yes
+
+- name: Setup worker nodes
+  hosts: k8s_workers
+  become: yes
+  roles:
+    - worker
+
+- name: Join workers to cluster
+  hosts: k8s_workers
+  become: yes
+  tasks:
+    - name: Copy join command to workers
+      copy:
+        src: /tmp/kubeadm_join_command.sh
+        dest: /tmp/kubeadm_join_command.sh
+        mode: '0755'
+
+    - name: Check if already joined
+      stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Join Kubernetes cluster
+      command: sh /tmp/kubeadm_join_command.sh
+      when: not kubelet_conf.stat.exists
+
+- name: Setup DevOps VM
+  hosts: devops
+  become: yes
+  roles:
+    - devops
+
+- name: Deploy Jenkins to Kubernetes
+  import_playbook: playbooks/deploy-jenkins.yml
+
+# The application is deployed before the images exist in Nexus. The pods stay
+# in ImagePullBackOff until the initial Jenkins builds (next import) push the
+# images and roll out new pods.
+- name: Deploy application infrastructure
+  import_playbook: playbooks/deploy-application.yml
+
+- name: Configure Jenkins and build the first images
+  import_playbook: playbooks/configure-jenkins.yml

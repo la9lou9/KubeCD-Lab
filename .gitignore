@@ -1,0 +1,10 @@
+.vagrant/
+node_modules/
+*.retry
+*.log
+.env
+.DS_Store
+.vscode/
+.kiro/
+ansible/.vault_pass
+ansible/group_vars/all/vault.yml

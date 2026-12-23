@@ -1,0 +1,234 @@
+---
+- name: Deploy Jenkins to Kubernetes
+  hosts: k8s_master
+  become_user: vagrant
+  tasks:
+    - name: Wait for Kubernetes API server to be ready
+      shell: kubectl get nodes
+      register: api_ready
+      until: api_ready.rc == 0
+      retries: 20
+      delay: 15
+
+    - name: Create jenkins namespace
+      shell: kubectl create namespace jenkins --dry-run=client -o yaml | kubectl apply -f -
+      changed_when: false
+
+    - name: Create Jenkins PersistentVolume
+      copy:
+        dest: /tmp/jenkins-pv.yaml
+        content: |
+          apiVersion: v1
+          kind: PersistentVolume
+          metadata:
+            name: jenkins-pv
+          spec:
+            capacity:
+              storage: 10Gi
+            accessModes:
+              - ReadWriteMany
+            nfs:
+              server: 192.168.56.13
+              path: /srv/nfs/k8s/jenkins
+            persistentVolumeReclaimPolicy: Retain
+
+    - name: Create Jenkins PersistentVolumeClaim
+      copy:
+        dest: /tmp/jenkins-pvc.yaml
+        content: |
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: jenkins-pvc
+            namespace: jenkins
+          spec:
+            accessModes:
+              - ReadWriteMany
+            resources:
+              requests:
+                storage: 10Gi
+
+    - name: Create Jenkins ServiceAccount
+      copy:
+        dest: /tmp/jenkins-sa.yaml
+        content: |
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: jenkins
+            namespace: jenkins
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: jenkins
+          rules:
+          - apiGroups: [""]
+            resources: ["pods", "pods/exec", "pods/log"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+          - apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["get"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: jenkins
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: jenkins
+          subjects:
+          - kind: ServiceAccount
+            name: jenkins
+            namespace: jenkins
+
+    - name: Create Jenkins Deployment
+      copy:
+        dest: /tmp/jenkins-deployment.yaml
+        content: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: jenkins
+            namespace: jenkins
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: jenkins
+            template:
+              metadata:
+                labels:
+                  app: jenkins
+              spec:
+                serviceAccountName: jenkins
+                containers:
+                - name: jenkins
+                  image: jenkins/jenkins:lts
+                  ports:
+                  - containerPort: 8080
+                  - containerPort: 50000
+                  securityContext:
+                    runAsUser: 0
+                  volumeMounts:
+                  - name: jenkins-home
+                    mountPath: /var/jenkins_home
+                  - name: docker-sock
+                    mountPath: /var/run/docker.sock
+                  - name: docker-bin
+                    mountPath: /usr/bin/docker
+                  - name: kubectl-bin
+                    mountPath: /usr/bin/kubectl
+                  env:
+                  - name: JAVA_OPTS
+                    value: ""
+                  - name: KUBECONFIG
+                    value: /var/jenkins_home/.kube/config
+                volumes:
+                - name: jenkins-home
+                  persistentVolumeClaim:
+                    claimName: jenkins-pvc
+                - name: docker-sock
+                  hostPath:
+                    path: /var/run/docker.sock
+                - name: docker-bin
+                  hostPath:
+                    path: /usr/bin/docker
+                - name: kubectl-bin
+                  hostPath:
+                    path: /usr/bin/kubectl
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: jenkins-service
+            namespace: jenkins
+          spec:
+            selector:
+              app: jenkins
+            ports:
+            - name: http
+              port: 8080
+              targetPort: 8080
+              nodePort: 30080
+            - name: agent
+              port: 50000
+              targetPort: 50000
+            type: NodePort
+
+    - name: Apply Jenkins ServiceAccount
+      command: kubectl apply -f /tmp/jenkins-sa.yaml
+
+    - name: Apply Jenkins PV
+      command: kubectl apply -f /tmp/jenkins-pv.yaml
+
+    - name: Apply Jenkins PVC
+      command: kubectl apply -f /tmp/jenkins-pvc.yaml
+
+    - name: Apply Jenkins Deployment
+      command: kubectl apply -f /tmp/jenkins-deployment.yaml
+
+    - name: Wait for Jenkins pod to be ready
+      command: kubectl wait --for=condition=ready pod -l app=jenkins -n jenkins --timeout=300s
+      register: jenkins_ready
+      until: jenkins_ready.rc == 0
+      retries: 5
+      delay: 30
+      changed_when: false
+
+    - name: Get Jenkins pod name
+      command: kubectl get pod -n jenkins -l app=jenkins -o jsonpath='{.items[0].metadata.name}'
+      register: jenkins_pod
+      changed_when: false
+
+    - name: Install Jenkins admin account init script
+      shell: |
+        kubectl exec -n jenkins {{ jenkins_pod.stdout }} -- mkdir -p /var/jenkins_home/init.groovy.d
+        cat << 'GROOVY' | kubectl exec -i -n jenkins {{ jenkins_pod.stdout }} -- tee /var/jenkins_home/init.groovy.d/basic-security.groovy > /dev/null
+        import jenkins.model.*
+        import hudson.security.*
+        def instance = Jenkins.getInstance()
+        def hudsonRealm = new HudsonPrivateSecurityRealm(false)
+        hudsonRealm.createAccount("{{ jenkins_user }}", "{{ vault_jenkins_password }}")
+        instance.setSecurityRealm(hudsonRealm)
+        def strategy = new FullControlOnceLoggedInAuthorizationStrategy()
+        instance.setAuthorizationStrategy(strategy)
+        instance.save()
+        GROOVY
+
+    - name: Restart Jenkins to apply the admin account
+      command: kubectl rollout restart deployment/jenkins -n jenkins
+
+    - name: Wait for Jenkins rollout to finish
+      command: kubectl rollout status deployment/jenkins -n jenkins --timeout=300s
+      changed_when: false
+
+    - name: Wait for Jenkins login page
+      uri:
+        url: http://192.168.56.10:30080/login
+        status_code: [200, 403]
+      register: result
+      until: result.status in [200, 403]
+      retries: 30
+      delay: 10
+
+    - name: Get Jenkins pod name after restart
+      command: kubectl get pod -n jenkins -l app=jenkins -o jsonpath='{.items[0].metadata.name}'
+      register: jenkins_pod
+      changed_when: false
+
+    - name: Create .kube directory inside the Jenkins home
+      command: kubectl exec -n jenkins {{ jenkins_pod.stdout }} -- mkdir -p /var/jenkins_home/.kube
+      changed_when: false
+
+    - name: Copy kubeconfig into the Jenkins home
+      command: kubectl cp /home/vagrant/.kube/config jenkins/{{ jenkins_pod.stdout }}:/var/jenkins_home/.kube/config
+      changed_when: false
+
+    - name: Display Jenkins access information
+      debug:
+        msg:
+          - "Jenkins running at: {{ jenkins_url }}"
+          - "Username: {{ jenkins_user }}"
+          - "Password: (see vault)"

@@ -1,0 +1,270 @@
+---
+- name: Configure Jenkins with plugins and jobs
+  hosts: k8s_master
+  become_user: vagrant
+
+  tasks:
+    - name: Wait for Jenkins to be fully running
+      uri:
+        url: "{{ jenkins_url }}"
+        status_code: [200, 403]
+      register: jenkins_check
+      until: jenkins_check.status in [200, 403]
+      retries: 30
+      delay: 10
+
+    - name: Get Jenkins crumb for configuration API calls
+      uri:
+        url: "{{ jenkins_url }}/crumbIssuer/api/json"
+        method: GET
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        return_content: yes
+      register: crumb_configure
+
+    - name: Install Jenkins plugins
+      uri:
+        url: "{{ jenkins_url }}/pluginManager/install"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_configure.content | from_json).crumb }}"
+          Cookie: "{{ crumb_configure.cookies_string }}"
+        body: "plugin.docker-workflow=&plugin.kubernetes=&plugin.git=&plugin.workflow-aggregator=&plugin.gitea=&plugin.credentials-binding="
+        body_format: form-urlencoded
+        status_code: [200, 302]
+      ignore_errors: yes
+
+    - name: Create Gitea repos for vagrant user
+      uri:
+        url: "{{ gitea_url }}/api/v1/user/repos"
+        method: POST
+        user: "{{ gitea_user }}"
+        password: "{{ vault_gitea_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          name: "{{ item }}"
+          private: false
+          auto_init: true
+          default_branch: "main"
+        status_code: [201, 409]
+      loop:
+        - myapp-frontend
+        - myapp-backend
+      ignore_errors: yes
+
+    - name: Configure git identity for repository pushes
+      shell: |
+        git config --global user.email "vagrant@localhost"
+        git config --global user.name "vagrant"
+      changed_when: false
+
+    - name: Push application code (including Jenkinsfile) to Gitea
+      shell: |
+        set -e
+        cd /tmp
+        rm -rf myapp-{{ item }}-push
+        git clone "http://{{ gitea_user }}:{{ vault_gitea_password }}@{{ gitea_url | regex_replace('^https?://', '') }}/{{ gitea_user }}/myapp-{{ item }}.git" myapp-{{ item }}-push
+        cd myapp-{{ item }}-push
+        # Copy the app sources (including dotfiles) but never the local .git dir
+        tar -C /vagrant/app/{{ item }} --exclude=.git -cf - . | tar -xf -
+        git add -A
+        git diff --cached --quiet || git commit -m "Add {{ item }} application code"
+        git push origin main
+      loop:
+        - frontend
+        - backend
+      ignore_errors: yes
+
+    - name: Create Nexus registry credential in Jenkins
+      uri:
+        url: "{{ jenkins_url }}/credentials/store/system/domain/_/createCredentials"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_configure.content | from_json).crumb }}"
+          Cookie: "{{ crumb_configure.cookies_string }}"
+          Content-Type: "application/xml"
+        body: |
+          <com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>
+            <scope>GLOBAL</scope>
+            <id>nexus-credentials</id>
+            <description>Nexus Docker registry</description>
+            <username>{{ nexus_user }}</username>
+            <password>{{ vault_nexus_password }}</password>
+          </com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>
+        status_code: [200, 302, 400]
+      ignore_errors: yes
+
+    - name: Wait for Jenkins plugins to install
+      uri:
+        url: "{{ jenkins_url }}/updateCenter/installStatus"
+        method: GET
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        return_content: yes
+        status_code: 200
+      register: plugin_status
+      until: "'Pending' not in plugin_status.content"
+      retries: 20
+      delay: 15
+      ignore_errors: yes
+
+    - name: Restart Jenkins after plugin install
+      uri:
+        url: "{{ jenkins_url }}/safeRestart"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_configure.content | from_json).crumb }}"
+          Cookie: "{{ crumb_configure.cookies_string }}"
+        status_code: [200, 302, 503]
+      ignore_errors: yes
+
+    - name: Wait for Jenkins to come back after restart
+      uri:
+        url: "{{ jenkins_url }}/crumbIssuer/api/json"
+        method: GET
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        return_content: yes
+        status_code: 200
+      register: crumb_after_restart
+      until: crumb_after_restart.status == 200
+      retries: 20
+      delay: 15
+
+    - name: Create Jenkins pipeline jobs
+      uri:
+        url: "{{ jenkins_url }}/createItem?name=myapp-{{ item }}"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_after_restart.content | from_json).crumb }}"
+          Cookie: "{{ crumb_after_restart.cookies_string }}"
+          Content-Type: "application/xml"
+        body: "{{ lookup('template', 'jenkins-job.xml.j2') }}"
+        status_code: [200, 400]
+      loop:
+        - frontend
+        - backend
+      ignore_errors: yes
+
+    - name: Update Jenkins pipeline job configuration
+      uri:
+        url: "{{ jenkins_url }}/job/myapp-{{ item }}/config.xml"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_after_restart.content | from_json).crumb }}"
+          Cookie: "{{ crumb_after_restart.cookies_string }}"
+          Content-Type: "application/xml"
+        body: "{{ lookup('template', 'jenkins-job.xml.j2') }}"
+        status_code: [200]
+      loop:
+        - frontend
+        - backend
+      ignore_errors: yes
+
+    - name: Create Gitea webhook for each repository
+      uri:
+        url: "{{ gitea_url }}/api/v1/repos/{{ gitea_user }}/myapp-{{ item }}/hooks"
+        method: POST
+        user: "{{ gitea_user }}"
+        password: "{{ vault_gitea_password }}"
+        force_basic_auth: yes
+        body_format: json
+        body:
+          type: "gitea"
+          active: true
+          events: [push]
+          config:
+            url: "{{ jenkins_url }}/gitea-webhook/post"
+            content_type: "json"
+        status_code: [201, 422]
+      loop:
+        - frontend
+        - backend
+      ignore_errors: yes
+
+    #
+    # Trigger the first build of each pipeline so the images exist in Nexus
+    # before deploy-application is expected to have healthy pods.
+    #
+    - name: Trigger initial frontend build
+      uri:
+        url: "{{ jenkins_url }}/job/myapp-frontend/build"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_after_restart.content | from_json).crumb }}"
+          Cookie: "{{ crumb_after_restart.cookies_string }}"
+        status_code: [201]
+
+    - name: Trigger initial backend build
+      uri:
+        url: "{{ jenkins_url }}/job/myapp-backend/build"
+        method: POST
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        headers:
+          Jenkins-Crumb: "{{ (crumb_after_restart.content | from_json).crumb }}"
+          Cookie: "{{ crumb_after_restart.cookies_string }}"
+        status_code: [201]
+
+    - name: Wait for the frontend pipeline to succeed
+      uri:
+        url: "{{ jenkins_url }}/job/myapp-frontend/lastBuild/api/json?tree=result"
+        method: GET
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        return_content: yes
+        status_code: [200, 404]
+      register: frontend_build
+      until: frontend_build.status == 200 and frontend_build.json.result == 'SUCCESS'
+      retries: 30
+      delay: 20
+
+    - name: Wait for the backend pipeline to succeed
+      uri:
+        url: "{{ jenkins_url }}/job/myapp-backend/lastBuild/api/json?tree=result"
+        method: GET
+        user: "{{ jenkins_user }}"
+        password: "{{ vault_jenkins_password }}"
+        force_basic_auth: yes
+        return_content: yes
+        status_code: [200, 404]
+      register: backend_build
+      until: backend_build.status == 200 and backend_build.json.result == 'SUCCESS'
+      retries: 30
+      delay: 20
+
+    - name: Display configuration summary
+      debug:
+        msg:
+          - "================================================================"
+          - "Setup complete!"
+          - "  Jenkins:  {{ jenkins_url }}  ({{ jenkins_user }}/vault)"
+          - "  Gitea:    {{ gitea_url }}    ({{ gitea_user }}/vault)"
+          - "  Nexus:    {{ nexus_url }}"
+          - "  Frontend: http://192.168.56.10:30082"
+          - "  Backend:  http://192.168.56.10:30081"
+          - "================================================================"

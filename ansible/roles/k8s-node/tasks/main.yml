@@ -1,0 +1,103 @@
+---
+# Shared tasks for all Kubernetes nodes (master and workers)
+
+- name: Create keyrings directory
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Download Kubernetes signing key
+  get_url:
+    url: https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key
+    dest: /tmp/kubernetes-release.key
+    mode: '0644'
+
+- name: Add Kubernetes signing key to keyring
+  shell: |
+    cat /tmp/kubernetes-release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Add Kubernetes apt repository
+  apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /"
+    state: present
+    filename: kubernetes
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+
+- name: Install Docker
+  apt:
+    name: docker.io
+    state: present
+
+- name: Start and enable Docker
+  service:
+    name: docker
+    state: started
+    enabled: yes
+
+- name: Configure Docker insecure registry for Nexus
+  copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {"insecure-registries":["{{ nexus_registry }}"]}
+
+- name: Restart Docker
+  service:
+    name: docker
+    state: restarted
+
+- name: Create containerd config directory
+  file:
+    path: /etc/containerd
+    state: directory
+    mode: '0755'
+
+- name: Generate containerd default config
+  shell: containerd config default > /etc/containerd/config.toml
+  changed_when: false
+
+- name: Set SystemdCgroup to true
+  shell: sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+  changed_when: false
+
+- name: Set containerd config_path to single directory
+  shell: |
+    sed -i "s|config_path = ''|config_path = '/etc/containerd/certs.d'|" /etc/containerd/config.toml
+    sed -i "s|config_path = '/etc/containerd/certs.d:/etc/docker/certs.d'|config_path = '/etc/containerd/certs.d'|" /etc/containerd/config.toml
+  changed_when: false
+
+- name: Create Nexus registry directory for containerd
+  file:
+    path: /etc/containerd/certs.d/{{ nexus_registry }}
+    state: directory
+    mode: '0755'
+
+- name: Configure containerd hosts.toml for Nexus registry
+  copy:
+    dest: /etc/containerd/certs.d/{{ nexus_registry }}/hosts.toml
+    content: |
+      server = "http://{{ nexus_registry }}"
+
+      [host."http://{{ nexus_registry }}"]
+        capabilities = ["pull", "resolve", "push"]
+        skip_verify = true
+        override_path = false
+
+      [host."http://{{ nexus_registry }}".header]
+        Authorization = ["Basic {{ (nexus_user + ':' + vault_nexus_password) | b64encode }}"]
+
+- name: Restart containerd
+  service:
+    name: containerd
+    state: restarted
+
+- name: Set kubelet node IP
+  shell: |
+    IP=$(ip addr show enp0s8 | grep "inet " | awk '{print $2}' | cut -d/ -f1)
+    echo "KUBELET_EXTRA_ARGS=--node-ip=$IP" > /etc/default/kubelet
+  changed_when: false

@@ -1,0 +1,9 @@
+---
+# Plain (non-secret) vars
+jenkins_url: "http://192.168.56.10:30080"
+gitea_url: "http://192.168.56.13:3000"
+nexus_url: "http://192.168.56.13:8081"
+nexus_registry: "192.168.56.13:8082"
+gitea_user: "vagrant"
+jenkins_user: "admin"
+nexus_user: "admin"

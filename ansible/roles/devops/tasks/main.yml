@@ -1,0 +1,280 @@
+---
+- name: Create keyrings directory
+  file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Download Kubernetes signing key
+  get_url:
+    url: https://pkgs.k8s.io/core:/stable:/v1.30/deb/Release.key
+    dest: /tmp/kubernetes-release.key
+    mode: '0644'
+
+- name: Add Kubernetes signing key to keyring
+  shell: |
+    cat /tmp/kubernetes-release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Add Kubernetes apt repository
+  apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.30/deb/ /"
+    state: present
+    filename: kubernetes
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+
+- name: Install DevOps packages
+  apt:
+    name:
+      - docker.io
+      - git
+      - kubectl
+      - nfs-kernel-server
+    state: present
+
+- name: Start Docker
+  service:
+    name: docker
+    state: started
+    enabled: yes
+
+- name: Add vagrant user to docker group
+  user:
+    name: vagrant
+    groups: docker
+    append: yes
+
+- name: Reset SSH connection to apply docker group membership
+  meta: reset_connection
+
+- name: Create devops directory
+  file:
+    path: /home/vagrant/devops
+    state: directory
+    owner: vagrant
+    group: vagrant
+    mode: '0755'
+
+- name: Create docker-compose.yml
+  copy:
+    dest: /home/vagrant/devops/docker-compose.yml
+    owner: vagrant
+    group: vagrant
+    mode: '0644'
+    content: |
+      version: '3.8'
+      services:
+        gitea:
+          image: gitea/gitea:latest
+          container_name: gitea
+          restart: always
+          ports:
+            - "3000:3000"
+            - "222:22"
+          volumes:
+            - gitea_data:/data
+          environment:
+            - USER_UID=1000
+            - USER_GID=1000
+            - GITEA__server__ROOT_URL=http://192.168.56.13:3000
+            - GITEA__security__INSTALL_LOCK=true
+            - GITEA__database__DB_TYPE=sqlite3
+            - GITEA__database__PATH=/data/gitea/gitea.db
+        
+        nexus:
+          image: sonatype/nexus3:latest
+          container_name: nexus
+          restart: always
+          ports:
+            - "8081:8081"
+            - "8082:8082"
+          volumes:
+            - nexus_data:/nexus-data
+      
+      volumes:
+        gitea_data:
+        nexus_data:
+
+- name: Install docker-compose v2
+  shell: |
+    curl -L "https://github.com/docker/compose/releases/download/v2.24.0/docker-compose-linux-x86_64" -o /usr/local/bin/docker-compose
+    chmod +x /usr/local/bin/docker-compose
+
+- name: Start DevOps containers
+  shell: docker-compose up -d
+  args:
+    chdir: /home/vagrant/devops
+  become: yes
+  become_user: root
+
+- name: Wait for Gitea to be ready
+  uri:
+    url: http://localhost:3000
+    status_code: [200, 302]
+  register: gitea_check
+  until: gitea_check.status in [200, 302]
+  retries: 20
+  delay: 10
+
+- name: Create Gitea admin user
+  shell: |
+    docker exec --user git gitea gitea admin user create \
+      --username {{ gitea_user }} \
+      --password {{ vault_gitea_password }} \
+      --email {{ gitea_user }}@localhost \
+      --admin \
+      --must-change-password=false
+  register: gitea_admin_create
+  failed_when:
+    - gitea_admin_create.rc != 0
+    - "'already exists' not in gitea_admin_create.stderr"
+    - "'user already exists' not in gitea_admin_create.stdout"
+  changed_when: gitea_admin_create.rc == 0
+
+- name: Wait for Nexus to be ready
+  uri:
+    url: http://localhost:8081/service/rest/v1/status
+    status_code: 200
+  register: nexus_check
+  until: nexus_check.status == 200
+  retries: 30
+  delay: 15
+
+- name: Check if Nexus generated password file exists
+  shell: docker exec nexus test -f /nexus-data/admin.password && echo "exists" || echo "missing"
+  register: nexus_pw_file
+  changed_when: false
+
+- name: Read Nexus generated admin password
+  shell: docker exec nexus cat /nexus-data/admin.password
+  register: nexus_generated_password
+  when: nexus_pw_file.stdout == "exists"
+
+- name: Set Nexus admin password
+  uri:
+    url: "http://localhost:8081/service/rest/v1/security/users/admin/change-password"
+    method: PUT
+    user: "{{ nexus_user }}"
+    password: "{{ nexus_generated_password.stdout }}"
+    force_basic_auth: yes
+    body: "{{ vault_nexus_password }}"
+    headers:
+      Content-Type: "text/plain"
+    status_code: [204, 403]
+  when: nexus_pw_file.stdout == "exists"
+  ignore_errors: yes
+
+- name: Enable Nexus Docker Bearer Token realm
+  uri:
+    url: "http://localhost:8081/service/rest/v1/security/realms/active"
+    method: PUT
+    user: "{{ nexus_user }}"
+    password: "{{ vault_nexus_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body: ["NexusAuthenticatingRealm", "DockerToken"]
+    status_code: [204]
+  ignore_errors: yes
+
+- name: Accept Nexus EULA
+  uri:
+    url: "http://localhost:8081/service/rest/v1/eula/accept"
+    method: PUT
+    user: "{{ nexus_user }}"
+    password: "{{ vault_nexus_password }}"
+    force_basic_auth: yes
+    status_code: [204, 200, 404]
+  ignore_errors: yes
+
+- name: Enable Nexus anonymous access
+  uri:
+    url: "http://localhost:8081/service/rest/v1/security/anonymous"
+    method: PUT
+    user: "{{ nexus_user }}"
+    password: "{{ vault_nexus_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      enabled: true
+      userId: "anonymous"
+      realmName: "NexusAuthorizingRealm"
+    status_code: [200, 204]
+  ignore_errors: yes
+
+- name: Create Nexus Docker hosted repository
+  uri:
+    url: "http://localhost:8081/service/rest/v1/repositories/docker/hosted"
+    method: POST
+    user: "{{ nexus_user }}"
+    password: "{{ vault_nexus_password }}"
+    force_basic_auth: yes
+    body_format: json
+    body:
+      name: "docker-hosted"
+      online: true
+      storage:
+        blobStoreName: "default"
+        strictContentTypeValidation: true
+        writePolicy: "allow"
+      docker:
+        v1Enabled: false
+        forceBasicAuth: false
+        httpPort: 8082
+    status_code: [201, 400]
+  ignore_errors: yes
+
+- name: Setup NFS export directory
+  file:
+    path: /srv/nfs/k8s
+    state: directory
+    mode: '0777'
+    owner: nobody
+    group: nogroup
+
+- name: Create subdirectories for NFS
+  file:
+    path: "/srv/nfs/k8s/{{ item }}"
+    state: directory
+    mode: '0777'
+    owner: nobody
+    group: nogroup
+  loop:
+    - jenkins
+    - mysql
+
+- name: Configure NFS exports
+  lineinfile:
+    path: /etc/exports
+    regexp: '^/srv/nfs/k8s\s'
+    line: '/srv/nfs/k8s 192.168.56.0/24(rw,sync,no_subtree_check,no_root_squash)'
+    create: yes
+
+- name: Export NFS shares
+  command: exportfs -ra
+
+- name: Start and enable NFS server
+  service:
+    name: nfs-kernel-server
+    state: started
+    enabled: yes
+
+- name: Create .kube directory
+  file:
+    path: /home/vagrant/.kube
+    state: directory
+    owner: vagrant
+    group: vagrant
+    mode: '0755'
+
+- name: Copy kubeconfig to devops-vm
+  copy:
+    src: /tmp/kubeconfig
+    dest: /home/vagrant/.kube/config
+    owner: vagrant
+    group: vagrant
+    mode: '0644'
+  ignore_errors: yes

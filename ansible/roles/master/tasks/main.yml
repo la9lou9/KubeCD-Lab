@@ -1,0 +1,113 @@
+---
+- name: Apply shared k8s-node setup
+  include_role:
+    name: k8s-node
+
+- name: Install NFS client on master
+  apt:
+    name: nfs-common
+    state: present
+
+- name: Install kubectl (master only)
+  apt:
+    name:
+      - kubeadm
+      - kubelet
+      - kubectl
+    state: present
+
+- name: Hold Kubernetes packages
+  dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubeadm
+    - kubelet
+    - kubectl
+
+- name: Reset kubeadm if previous state exists
+  shell: kubeadm reset -f && rm -rf /etc/kubernetes /var/lib/etcd
+  args:
+    removes: /etc/kubernetes/manifests/kube-apiserver.yaml
+  ignore_errors: yes
+
+- name: Initialize Kubernetes master
+  command: kubeadm init --pod-network-cidr=10.244.0.0/16 --apiserver-advertise-address=192.168.56.10
+  args:
+    creates: /etc/kubernetes/admin.conf
+
+- name: Create .kube directory for vagrant user
+  file:
+    path: /home/vagrant/.kube
+    state: directory
+    owner: vagrant
+    group: vagrant
+    mode: '0755'
+
+- name: Copy kubeconfig for vagrant
+  copy:
+    remote_src: yes
+    src: /etc/kubernetes/admin.conf
+    dest: /home/vagrant/.kube/config
+    owner: vagrant
+    group: vagrant
+    mode: '0644'
+
+- name: Fetch kubeconfig from master
+  fetch:
+    src: /home/vagrant/.kube/config
+    dest: /tmp/kubeconfig
+    flat: yes
+
+- name: Restart kubelet to stabilize
+  service:
+    name: kubelet
+    state: restarted
+
+- name: Wait for API server
+  wait_for:
+    host: 192.168.56.10
+    port: 6443
+    delay: 30
+    timeout: 180
+
+- name: Wait for API server to be ready
+  become_user: vagrant
+  command: kubectl get nodes
+  register: result
+  until: result.rc == 0
+  retries: 10
+  delay: 15
+
+- name: Remove control-plane taint to allow scheduling on master
+  become_user: vagrant
+  command: kubectl taint nodes master node-role.kubernetes.io/control-plane:NoSchedule-
+  ignore_errors: yes
+
+- name: Apply Flannel CNI
+  become_user: vagrant
+  shell: |
+    curl -s https://raw.githubusercontent.com/flannel-io/flannel/master/Documentation/kube-flannel.yml | \
+    sed 's/- --kube-subnet-mgr/- --kube-subnet-mgr\n        - --iface=enp0s8/' | \
+    kubectl apply -f -
+
+- name: Wait for Flannel to be ready
+  become_user: vagrant
+  command: kubectl rollout status daemonset/kube-flannel-ds -n kube-flannel --timeout=120s
+  register: result
+  until: result.rc == 0
+  retries: 20
+  delay: 20
+  ignore_errors: yes
+
+- name: Generate join command
+  become_user: vagrant
+  command: kubeadm token create --print-join-command
+  register: join_cmd
+  changed_when: false
+
+- name: Save join command for workers
+  copy:
+    content: "{{ join_cmd.stdout }}"
+    dest: /tmp/kubeadm_join_command.sh
+    mode: '0755'

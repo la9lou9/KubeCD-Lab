@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Counter</title>
+  <style>
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      margin: 0;
+      font-family: sans-serif;
+      background: #f0f0f0;
+    }
+    h1 { font-size: 5rem; margin: 0 0 20px; }
+    button {
+      font-size: 1.5rem;
+      padding: 16px 40px;
+      background: #0070f3;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:hover { background: #005bb5; }
+    button:active { transform: scale(0.97); }
+  </style>
+</head>
+<body>
+  <h1 id="count">...</h1>
+  <button onclick="increment()">+1</button>
+
+  <script>
+    // Use the host the page was loaded from so this also works when the UI is
+    // opened from another machine (the API NodePort is 30081 on any node).
+    const API = `http://${location.hostname}:30081/api/counter`;
+
+    async function load() {
+      const res = await fetch(API);
+      const data = await res.json();
+      document.getElementById('count').textContent = data.count;
+    }
+
+    async function increment() {
+      const res = await fetch(API, { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('count').textContent = data.count;
+    }
+
+    load();
+  </script>
+</body>
+</html>

@@ -1,0 +1,3 @@
+# Never commit the unencrypted vault
+group_vars/all/vault.yml
+.vault_pass

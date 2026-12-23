@@ -1,0 +1,28 @@
+---
+- name: Apply shared k8s-node setup
+  include_role:
+    name: k8s-node
+
+- name: Install NFS client
+  apt:
+    name: nfs-common
+    state: present
+
+- name: Install Kubernetes node packages
+  apt:
+    name:
+      - kubeadm
+      - kubelet
+      # kubectl is needed on every node because the Jenkins pod schedules on a
+      # worker and mounts the host kubectl binary via hostPath.
+      - kubectl
+    state: present
+
+- name: Hold Kubernetes packages
+  dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop:
+    - kubeadm
+    - kubelet
+    - kubectl
